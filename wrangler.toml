@@ -1,6 +1,6 @@
 # 公共模板：首次部署创建自己的 Worker 和 D1；更新既有实例请保留原资源。
 # 部署按钮会把用户选择的名称与新建的资源 ID 写入用户自己的仓库。
-name = "worker-purge-template"
+name = "worker-purge"
 main = "src/index.ts"
 compatibility_date = "2025-09-01"
 compatibility_flags = ["nodejs_compat"]
@@ -11,8 +11,8 @@ crons = ["17 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
-database_name = "worker-purge-template"
-# 不填写维护者的 database_id。Wrangler 自动创建/复用当前 Worker 关联的 D1。
+database_name = "worker-purge"
+database_id = "71d34402-fa87-4309-b706-733d8b0e952c"
 
 [assets]
 directory = "./public"

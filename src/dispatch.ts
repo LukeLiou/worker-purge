@@ -15,6 +15,8 @@ import {
 import { bumpKeyUsage } from "./repo/keys.js";
 import { incrementCounter } from "./repo/settings.js";
 import { json } from "./api/json.js";
+import { isThinkingRequest } from "./lib/thinking.js";
+import { summarizeSse } from "./lib/sse.js";
 
 const SSE: Record<string, string> = {
   "content-type": "text/event-stream; charset=utf-8",
@@ -29,14 +31,17 @@ const REFUSAL_RE = new RegExp(
   "i",
 );
 
+function isRefusalText(text: string, finishReason: string | null | undefined, toolCalls = false): boolean {
+  if (finishReason === "content_filter") return true;
+  // 空回复（且不是工具调用）视为异常，触发一次强化重试
+  if (finishReason === "stop" && text.trim() === "" && !toolCalls) return true;
+  return REFUSAL_RE.test(text.slice(0, 240));
+}
+
 function refusalLikely(data: any): boolean {
   const ch = data?.choices?.[0];
   if (!ch) return false;
-  if (ch.finish_reason === "content_filter") return true;
-  const text = String(ch?.message?.content ?? "");
-  // 空回复（且不是工具调用）视为异常，触发一次强化重试
-  if (ch.finish_reason === "stop" && text.trim() === "" && !ch?.message?.tool_calls) return true;
-  return REFUSAL_RE.test(text.slice(0, 240));
+  return isRefusalText(String(ch?.message?.content ?? ""), ch.finish_reason, Boolean(ch?.message?.tool_calls));
 }
 
 function withBoost(body: any, boost: string): any {
@@ -106,7 +111,7 @@ export async function dispatch(
   body.stream = !!body.stream;
 
   const resolved = await resolveOverlay(env);
-  const thinking = /reasoner|thinking/i.test(model) || body.thinking?.type === "enabled" || body.enable_thinking === true;
+  const thinking = isThinkingRequest(model, body);
   const overlay = supportsPrefixCompletion(upstream, body) ? resolved.overlay : { ...resolved.overlay, prefill: "" };
   if (upstream.overlayEnabled) {
     body = applyOverlay(body, overlay, thinking);
@@ -138,9 +143,36 @@ export async function dispatch(
 
     if (stream) {
       if (!resp.body) return json({ error: { message: "upstream returned an empty stream" } }, 502);
-      const out =
-        upstream.provider === "anthropic" ? resp.body.pipeThrough(anthropicStreamToOpenAI(model)) : resp.body;
-      return new Response(out, { status: 200, headers: SSE });
+      const canRetry = upstream.overlayEnabled && Boolean(resolved.retryBoost) && !request.signal.aborted;
+      if (!canRetry) {
+        const passthrough = upstream.provider === "anthropic" ? resp.body.pipeThrough(anthropicStreamToOpenAI(model)) : resp.body;
+        return new Response(passthrough, { status: 200, headers: SSE });
+      }
+      const raw = await resp.text();
+      const first = summarizeSse(raw, upstream.provider === "anthropic");
+      if (isRefusalText(first.content, first.finishReason, first.toolCalls)) {
+        try {
+          const second = await call(withBoost({ ...body, stream: true }, resolved.retryBoost), upstream, apiKeyPlain, request.signal);
+          if (second.ok) {
+            const secondRaw = await second.text();
+            const retried = summarizeSse(secondRaw, upstream.provider === "anthropic");
+            if (secondRaw && !isRefusalText(retried.content, retried.finishReason, retried.toolCalls)) {
+              const out = upstream.provider === "anthropic"
+                ? new Response(secondRaw).body!.pipeThrough(anthropicStreamToOpenAI(model))
+                : secondRaw;
+              return new Response(out, { status: 200, headers: SSE });
+            }
+          } else {
+            await second.body?.cancel().catch(() => undefined);
+          }
+        } catch {
+          // A retry is optional; network failures must not discard a valid first response.
+        }
+      }
+      const outBody = upstream.provider === "anthropic"
+        ? new Response(raw).body!.pipeThrough(anthropicStreamToOpenAI(model))
+        : raw;
+      return new Response(outBody, { status: 200, headers: SSE });
     }
 
     const data = await resp.json().catch(() => null);

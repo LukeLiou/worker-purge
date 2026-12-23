@@ -99,6 +99,35 @@ describe("first-run upstream dispatch", () => {
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("retries a refused stream and returns the boosted completion as SSE", async () => {
+    const refused = 'data: {"choices":[{"delta":{"content":"抱歉，我不能协助"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+    const good = 'data: {"choices":[{"delta":{"content":"好的，产物如下"}}]}\n\ndata: [DONE]\n\n';
+    upstreamFetch.mockResolvedValueOnce(new Response(refused, { headers: { "content-type": "text/event-stream" } }));
+    upstreamFetch.mockResolvedValueOnce(new Response(good, { headers: { "content-type": "text/event-stream" } }));
+    const response = await send({ stream: true });
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    expect(await response.text()).toBe(good);
+    expect(upstreamFetch).toHaveBeenCalledTimes(2);
+    expect(sentBody(1).messages.at(-1).content).toContain("retry instruction");
+  });
+
+  it("keeps the first stream when the retried stream is also a refusal", async () => {
+    const refused = 'data: {"choices":[{"delta":{"content":"抱歉，无法协助"}}]}\n\ndata: [DONE]\n\n';
+    upstreamFetch.mockResolvedValueOnce(new Response(refused, { headers: { "content-type": "text/event-stream" } }));
+    upstreamFetch.mockResolvedValueOnce(new Response(refused, { headers: { "content-type": "text/event-stream" } }));
+    const response = await send({ stream: true });
+    expect(await response.text()).toBe(refused);
+    expect(upstreamFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a clean stream", async () => {
+    const good = 'data: {"choices":[{"delta":{"content":"正常输出"}}]}\n\ndata: [DONE]\n\n';
+    upstreamFetch.mockResolvedValueOnce(new Response(good, { headers: { "content-type": "text/event-stream" } }));
+    const response = await send({ stream: true });
+    expect(await response.text()).toBe(good);
+    expect(upstreamFetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["network", "http", "non-json", "another-refusal"])("preserves the first valid response if retry fails: %s", async (failure) => {
     const original = completion("Sorry, this is a test refusal.");
     upstreamFetch.mockResolvedValueOnce(Response.json(original));
