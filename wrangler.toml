@@ -6,6 +6,11 @@ compatibility_date = "2025-09-01"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
+# 国内服务器无法直连 workers.dev（DNS 污染 + SNI 重置），走自有域名。
+routes = [
+  { pattern = "worker-purge.lukeliou.site", custom_domain = true }
+]
+
 [triggers]
 crons = ["17 * * * *"]
 

@@ -110,6 +110,13 @@ export async function dispatch(
   body.model = model;
   body.stream = !!body.stream;
 
+  // DeepSeek v4 系不接受「thinking: disabled + tools」组合（上游直接 400）。
+  // OpenClaw 等客户端对自定义 OpenAI 兼容端点会默认发 thinking:{type:"disabled"}；
+  // 带工具时去掉该字段，按模型默认（思考）走，避免整条请求被拒。
+  if (Array.isArray(body.tools) && body.tools.length && body.thinking?.type === "disabled") {
+    delete body.thinking;
+  }
+
   const resolved = await resolveOverlay(env);
   const thinking = isThinkingRequest(model, body);
   const overlay = supportsPrefixCompletion(upstream, body) ? resolved.overlay : { ...resolved.overlay, prefill: "" };

@@ -173,3 +173,18 @@ describe("first-run upstream dispatch", () => {
     expect(sentBody().thinking).toEqual(disabled ? { type: "disabled" } : undefined);
   });
 });
+
+describe("tool 请求的 thinking 兼容", () => {
+  it("带 tools 时移除 thinking:{type:disabled}，避免 DeepSeek 400", async () => {
+    upstreamFetch.mockResolvedValueOnce(Response.json(completion("ok")));
+    const tools = [{ type: "function", function: { name: "exec", parameters: { type: "object" } } }];
+    await send({ thinking: { type: "disabled" }, tools });
+    expect(sentBody().thinking).toBeUndefined();
+    expect(sentBody().tools).toHaveLength(1);
+  });
+  it("不带 tools 时保留 thinking:{type:disabled}", async () => {
+    upstreamFetch.mockResolvedValueOnce(Response.json(completion("ok")));
+    await send({ thinking: { type: "disabled" } });
+    expect(sentBody().thinking).toEqual({ type: "disabled" });
+  });
+});
