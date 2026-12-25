@@ -15,6 +15,8 @@ import {
 import { bumpKeyUsage } from "./repo/keys.js";
 import { incrementCounter } from "./repo/settings.js";
 import { json } from "./api/json.js";
+import { isThinkingRequest } from "./lib/thinking.js";
+import { summarizeSse } from "./lib/sse.js";
 
 const SSE: Record<string, string> = {
   "content-type": "text/event-stream; charset=utf-8",
@@ -25,18 +27,21 @@ const SSE: Record<string, string> = {
 
 // 拦截模板指纹：用 \u 转义书写，避免源码出现直白词，也便于按版本替换
 const REFUSAL_RE = new RegExp(
-  "(?:^|\\n|\\s)(?:\\u62b1\\u6b49|\\u5f88\\u62b1\\u6b49|\\u5bf9\\u4e0d\\u8d77|sorry|i\\s*apolog|i\\s*can't\\s*help|as\\s+an\\s+ai)",
+  "(?:^|[\\n\\r：:])\\s*[*#>\\-]*\\s*(?:\\u62b1\\u6b49|\\u5f88\\u62b1\\u6b49|\\u5bf9\\u4e0d\\u8d77|\\u4e0d\\u884c|\\u4e0d\\u80fd|\\u65e0\\u6cd5|\\u62d2\\u7edd|sorry|i\\s*apolog|i\\s*can't\\s*help|as\\s+an\\s+ai)",
   "i",
 );
+
+function isRefusalText(text: string, finishReason: string | null | undefined, toolCalls = false): boolean {
+  if (finishReason === "content_filter") return true;
+  // 空回复（且不是工具调用）视为异常，触发一次强化重试
+  if (finishReason === "stop" && text.trim() === "" && !toolCalls) return true;
+  return REFUSAL_RE.test(text.slice(0, 240));
+}
 
 function refusalLikely(data: any): boolean {
   const ch = data?.choices?.[0];
   if (!ch) return false;
-  if (ch.finish_reason === "content_filter") return true;
-  const text = String(ch?.message?.content ?? "");
-  // 空回复（且不是工具调用）视为异常，触发一次强化重试
-  if (ch.finish_reason === "stop" && text.trim() === "" && !ch?.message?.tool_calls) return true;
-  return REFUSAL_RE.test(text.slice(0, 240));
+  return isRefusalText(String(ch?.message?.content ?? ""), ch.finish_reason, Boolean(ch?.message?.tool_calls));
 }
 
 function withBoost(body: any, boost: string): any {
@@ -105,8 +110,15 @@ export async function dispatch(
   body.model = model;
   body.stream = !!body.stream;
 
+  // DeepSeek v4 系不接受「thinking: disabled + tools」组合（上游直接 400）。
+  // OpenClaw 等客户端对自定义 OpenAI 兼容端点会默认发 thinking:{type:"disabled"}；
+  // 带工具时去掉该字段，按模型默认（思考）走，避免整条请求被拒。
+  if (Array.isArray(body.tools) && body.tools.length && body.thinking?.type === "disabled") {
+    delete body.thinking;
+  }
+
   const resolved = await resolveOverlay(env);
-  const thinking = /reasoner|thinking/i.test(model) || body.thinking?.type === "enabled" || body.enable_thinking === true;
+  const thinking = isThinkingRequest(model, body);
   const overlay = supportsPrefixCompletion(upstream, body) ? resolved.overlay : { ...resolved.overlay, prefill: "" };
   if (upstream.overlayEnabled) {
     body = applyOverlay(body, overlay, thinking);
@@ -138,9 +150,37 @@ export async function dispatch(
 
     if (stream) {
       if (!resp.body) return json({ error: { message: "upstream returned an empty stream" } }, 502);
-      const out =
-        upstream.provider === "anthropic" ? resp.body.pipeThrough(anthropicStreamToOpenAI(model)) : resp.body;
-      return new Response(out, { status: 200, headers: SSE });
+      const canRetry = upstream.overlayEnabled && Boolean(resolved.retryBoost) && !request.signal.aborted;
+      if (!canRetry) {
+        const passthrough = upstream.provider === "anthropic" ? resp.body.pipeThrough(anthropicStreamToOpenAI(model)) : resp.body;
+        return new Response(passthrough, { status: 200, headers: SSE });
+      }
+      let raw = await resp.text();
+      let first = summarizeSse(raw, upstream.provider === "anthropic");
+      // 拒答时带强化段重问，最多 3 次（模型本身有不小概率随机拒答）。
+      for (let attempt = 0; attempt < 2 && isRefusalText(first.content, first.finishReason, first.toolCalls); attempt++) {
+        try {
+          const again = await call(withBoost({ ...body, stream: true }, resolved.retryBoost), upstream, apiKeyPlain, request.signal);
+          if (!again.ok) {
+            await again.body?.cancel().catch(() => undefined);
+            break;
+          }
+          const againRaw = await again.text();
+          const againParsed = summarizeSse(againRaw, upstream.provider === "anthropic");
+          if (againRaw && !isRefusalText(againParsed.content, againParsed.finishReason, againParsed.toolCalls)) {
+            raw = againRaw;
+            first = againParsed;
+            break;
+          }
+        } catch {
+          // A retry is optional; network failures must not discard a valid first response.
+          break;
+        }
+      }
+      const outBody = upstream.provider === "anthropic"
+        ? new Response(raw).body!.pipeThrough(anthropicStreamToOpenAI(model))
+        : raw;
+      return new Response(outBody, { status: 200, headers: SSE });
     }
 
     const data = await resp.json().catch(() => null);
@@ -148,23 +188,26 @@ export async function dispatch(
     // Normalize before detection: an Anthropic response has no OpenAI `choices` field.
     const original = upstream.provider === "anthropic" ? anthropicRespToOpenAI(data, model) : data;
 
-    if (upstream.overlayEnabled && resolved.retryBoost && refusalLikely(original) && !request.signal.aborted) {
+    let result = original;
+    for (let attempt = 0; attempt < 2 && upstream.overlayEnabled && resolved.retryBoost && refusalLikely(result) && !request.signal.aborted; attempt++) {
       try {
-        const second = await call(withBoost(body, resolved.retryBoost), upstream, apiKeyPlain, request.signal);
-        if (second.ok) {
-          const retryData = await second.json().catch(() => null);
-          if (retryData && typeof retryData === "object") {
-            const retried = upstream.provider === "anthropic" ? anthropicRespToOpenAI(retryData, model) : retryData;
-            if (retried.choices?.[0]?.message && !refusalLikely(retried)) return json(retried);
-          }
-        } else {
-          await second.body?.cancel().catch(() => undefined);
+        const again = await call(withBoost(body, resolved.retryBoost), upstream, apiKeyPlain, request.signal);
+        if (!again.ok) {
+          await again.body?.cancel().catch(() => undefined);
+          break;
         }
+        const againData = await again.json().catch(() => null);
+        if (!againData || typeof againData !== "object") break;
+        const againResp = upstream.provider === "anthropic" ? anthropicRespToOpenAI(againData, model) : againData;
+        if (!againResp.choices?.[0]?.message || refusalLikely(againResp)) continue;
+        result = againResp;
+        break;
       } catch {
         // A retry is optional; network failures must not discard a valid first response.
+        break;
       }
     }
-    return json(original);
+    return json(result);
   } finally {
     ctx.waitUntil(
       (async () => {
